@@ -29,12 +29,13 @@ import traceback
 import xmltodict
 from dictdiffer import diff
 import paramiko
+from typing import Dict, Optional, List
 
 # import NAPALM libraries
 
 from lxml import etree
 
-from napalm.base import NetworkDriver
+from napalm.base import NetworkDriver, models
 from napalm.base.exceptions import (
     ConnectionException,
     SessionLockedException,
@@ -110,6 +111,12 @@ class NokiaSROSDriver(NetworkDriver):
         # locking variables
         self.lock_disable = optional_args.get("lock_disable", False)
         self.session_config_lock = optional_args.get("config_lock", False)
+
+        # use classic CLI instead of MD-CLI (model-driven CLI)
+        self.classic_cli = optional_args.get("classic_cli", False)
+        if self.classic_cli:
+            # Create a dict to hold the full device config
+            self.full_config_dict: Dict = {}
 
         # namespace map
         self.nsmap = {
@@ -306,6 +313,77 @@ class NokiaSROSDriver(NetworkDriver):
             log.error("Error while finding text in xml: %s" % traceback.format_exc())
             value = default
         return str(value)
+
+    def _merge_value(self, existing, new):
+        """
+        Merge a new scalar value into existing value.
+        - If existing is list, append only if new not in list.
+        - If existing is scalar, convert to list if different.
+        """
+        if existing == new:
+            return existing
+        if isinstance(existing, list):
+            if new not in existing:
+                existing.append(new)
+            return existing
+        else:
+            if existing != new:
+                return [existing, new]
+            return existing
+
+    def _store_classic_cli_config(self, lines):
+        """
+        Convert Nokia SR OS classic CLI output into nested dictionary.
+        Handles repeated keys (converted to lists) and deduplicates values.
+
+        Args:
+            lines (List): a list of lines of output. The list should not contain
+            the newline characters still. 
+            Ex - pass in the result of "some\nexample".splitlines()
+        """
+
+        stack = [(-1, self.full_config_dict)]
+
+        for line in lines:
+            if not line.strip():
+                continue
+
+            indent = len(line) - len(line.lstrip())
+            content = line.strip()
+
+            if content == "exit":
+                continue
+
+            # Maybe skip no shutdown since that's implied given that the line exists at all?
+            if "no shutdown" in content:
+                continue
+
+            # Determine current parent
+            while stack and indent <= stack[-1][0]:
+                # If the current line is less indented than the previous level, we are leaving that block of config!
+                stack.pop()
+            parent = stack[-1][1]
+
+            if ' ' in content:
+                key, val = content.split(' ', 1)
+                if val.startswith('"') and val.endswith('"'):
+                    val = val[1:-1]
+
+                if key in parent:
+                    parent[key] = self._merge_value(parent[key], val)
+                else:
+                    parent[key] = val
+            else:
+                if content in parent:
+                    if isinstance(parent[content], dict):
+                        new_dict = parent[content]
+                    else:
+                        new_dict = {}
+                        parent[content] = new_dict
+                else:
+                    new_dict = {}
+                    parent[content] = new_dict
+                stack.append((indent, new_dict))
 
     def is_alive(self):
         """
@@ -568,64 +646,77 @@ class NokiaSROSDriver(NetworkDriver):
                 serial_number - Serial number of the device
                 interface_list - List of the interfaces of the device
         """
-        try:
-            interface_list = []
-            result = to_ele(self.conn.get(filter=GET_FACTS["_"]).data_xml)
+        if self.classic_cli:
+            # We cannot use the below method (which uses NETCONF) with classic CLI on nokia SR OS 
+            # Do this the old fashioned way
 
-            hostname = self._find_txt(
-                result,
-                "state_ns:state/state_ns:system/state_ns:oper-name",
-                default="",
-                namespaces=self.nsmap,
-            )
-            fqdn = hostname
-            uptime = self._find_txt(
-                result,
-                "state_ns:state/state_ns:system/state_ns:up-time",
-                default="",
-                namespaces=self.nsmap,
-            )
-            # In uptime, last three digits are milliseconds
-            if uptime:
-                uptime = uptime[:-3]+ "." + uptime[-3:]
-                uptime = convert(float, uptime, default=0.0)
-            else:
-                uptime = -1.0
-            interfaces = result.xpath(
-                "state_ns:state/state_ns:router/state_ns:interface/state_ns:interface-name",
-                namespaces=self.nsmap,
-            )
-            for i in interfaces:
-                interface_list.append(i.text)
+            facts: models.FactsDict = {} # type: ignore
 
-            return {
-                "vendor": "Nokia",
-                "model": self._find_txt(
+            # Run command to get config
+            result = self.cli(["admin display-config"])
+
+            # Parse the result dict into a bunch of lines, then pass
+            # self._store_classic_cli_config
+            pass
+        else:
+            try:
+                interface_list = []
+                result = to_ele(self.conn.get(filter=GET_FACTS["_"]).data_xml)
+
+                hostname = self._find_txt(
                     result,
-                    "state_ns:state/state_ns:system/state_ns:platform",
+                    "state_ns:state/state_ns:system/state_ns:oper-name",
                     default="",
                     namespaces=self.nsmap,
-                ),
-                "serial_number": self._find_txt(
+                )
+                fqdn = hostname
+                uptime = self._find_txt(
                     result,
-                    "state_ns:state/state_ns:chassis/state_ns:hardware-data/state_ns:serial-number",
+                    "state_ns:state/state_ns:system/state_ns:up-time",
                     default="",
                     namespaces=self.nsmap,
-                ),
-                "os_version": self._find_txt(
-                    result,
-                    "state_ns:state/state_ns:system/state_ns:version/state_ns:version-number",
-                    default="",
+                )
+                # In uptime, last three digits are milliseconds
+                if uptime:
+                    uptime = uptime[:-3]+ "." + uptime[-3:]
+                    uptime = convert(float, uptime, default=0.0)
+                else:
+                    uptime = -1.0
+                interfaces = result.xpath(
+                    "state_ns:state/state_ns:router/state_ns:interface/state_ns:interface-name",
                     namespaces=self.nsmap,
-                ),
-                "hostname": hostname,
-                "fqdn": fqdn,
-                "uptime": uptime,
-                "interface_list": interface_list,
-            }
-        except Exception as e:
-            print("Error in method get facts : {}".format(e))
-            log.error("Error in method get facts : %s" % traceback.format_exc())
+                )
+                for i in interfaces:
+                    interface_list.append(i.text)
+
+                return {
+                    "vendor": "Nokia",
+                    "model": self._find_txt(
+                        result,
+                        "state_ns:state/state_ns:system/state_ns:platform",
+                        default="",
+                        namespaces=self.nsmap,
+                    ),
+                    "serial_number": self._find_txt(
+                        result,
+                        "state_ns:state/state_ns:chassis/state_ns:hardware-data/state_ns:serial-number",
+                        default="",
+                        namespaces=self.nsmap,
+                    ),
+                    "os_version": self._find_txt(
+                        result,
+                        "state_ns:state/state_ns:system/state_ns:version/state_ns:version-number",
+                        default="",
+                        namespaces=self.nsmap,
+                    ),
+                    "hostname": hostname,
+                    "fqdn": fqdn,
+                    "uptime": uptime,
+                    "interface_list": interface_list,
+                }
+            except Exception as e:
+                print("Error in method get facts : {}".format(e))
+                log.error("Error in method get facts : %s" % traceback.format_exc())
 
     def get_interfaces(self):
         # All physical ports and interfaces
